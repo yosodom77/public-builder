@@ -496,6 +496,72 @@ print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
       fi
     fi
 
+    # --- transparent automatic test sharding for ANY Rust repo --------------------------------------------------
+    # When dispatched with shards=N and the recipe doesn't already read PB_IN_SHARD, place a lightweight
+    # `cargo` shim ahead on PATH that intercepts bare `cargo test ...` calls and delegates to pb_rust_test_sharded.
+    if [ -z "${PB_NO_RUST_FAST:-}" ] && { [ -f "$SRC/Cargo.toml" ] || [ -f "$SRC/app/Cargo.toml" ]; } \
+       && [ -f "$SRC/$RECIPE" ] && ! grep -q 'PB_IN_SHARD' "$SRC/$RECIPE"; then
+      CF_SHARD_I=1; CF_SHARD_N=1
+      for _k_idx in "${!IN_KEYS[@]}"; do
+        [ "${IN_KEYS[$_k_idx]}" = shard ] && CF_SHARD_I="${IN_VALS[$_k_idx]}"
+        [ "${IN_KEYS[$_k_idx]}" = shards ] && CF_SHARD_N="${IN_VALS[$_k_idx]}"
+      done
+      if [[ "$CF_SHARD_I" =~ ^[0-9]+$ && "$CF_SHARD_N" =~ ^[0-9]+$ ]] && [ "$CF_SHARD_N" -gt 1 ]; then
+        CF_SHIM_DIR="$WORK/cf-shims"
+        mkdir -p "$CF_SHIM_DIR"
+        cat > "$CF_SHIM_DIR/cargo" <<'CFSHIM'
+#!/usr/bin/env bash
+SHIM_DIR="$(cd "$(dirname "$0")" && pwd)"
+CLEAN_PATH=""
+IFS=':' read -r -a _parts <<< "$PATH"
+for _p in "${_parts[@]}"; do
+  [ "$_p" = "$SHIM_DIR" ] && continue
+  CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$_p"
+done
+export PATH="$CLEAN_PATH"
+REAL_CARGO="$(command -v cargo)"
+if [ -z "$REAL_CARGO" ]; then
+  echo "!! cf-shim: real cargo not found on PATH" >&2
+  exit 127
+fi
+# Detect subcommand `test` (allowing leading +toolchain).
+_idx=1
+while [ "$_idx" -le "$#" ]; do
+  _arg="${!_idx}"
+  case "$_arg" in
+    +*) _idx=$((_idx + 1)); continue ;;
+    *) break ;;
+  esac
+done
+if [ "$_idx" -le "$#" ] && [ "${!_idx}" = "test" ]; then
+  _has_selector=0
+  for _a in "$@"; do
+    case "$_a" in
+      --test|--test=*|--lib|--bin|--bin=*|--bins|--example|--example=*|--doc|--bench|--bench=*)
+        _has_selector=1; break ;;
+      --) break ;;
+    esac
+  done
+  if [ "$_has_selector" = 0 ] && [ -n "${PB_LIB:-}" ] && [ -f "$PB_LIB/pb.sh" ]; then
+    . "$PB_LIB/pb.sh"
+    _rest=()
+    _j=1
+    while [ "$_j" -le "$#" ]; do
+      if [ "$_j" -ne "$_idx" ]; then _rest+=("${!_j}"); fi
+      _j=$((_j + 1))
+    done
+    pb_rust_test_sharded "${_rest[@]}"
+    exit $?
+  fi
+fi
+exec "$REAL_CARGO" "$@"
+CFSHIM
+        chmod +x "$CF_SHIM_DIR/cargo"
+        RUST_FAST_ENV+=(PATH="$CF_SHIM_DIR:$PATH")
+        echo "== rust-fast: transparent test sharding enabled (shard $CF_SHARD_I/$CF_SHARD_N)"
+      fi
+    fi
+
     limited "$RLIMIT" "$SRC" env "${SCRUB[@]}" \
         ${CACHE_ENV[@]+"${CACHE_ENV[@]}"} ${RUST_FAST_ENV[@]+"${RUST_FAST_ENV[@]}"} ${RELEASE_ENV[@]+"${RELEASE_ENV[@]}"} "${LIB_ENV[@]}" \
         ${SECRET_ENV[@]+"${SECRET_ENV[@]}"} \
