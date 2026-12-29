@@ -239,12 +239,21 @@ fi
 # A submodule whose .gitmodules entry names a branch follows that branch's tip, never the commit the repo records (the
 # owner, 2026-12-10: no Buddy app stays on a pinned MaterialBase). It is checked out at the tip and staged in this
 # throwaway checkout's index, so the gate's copy and every later `git submodule update` in a recipe keep the tip.
+# Only the tip is cloned (one commit), like the main checkout: MaterialBase's whole history is over 100 MB. The clone
+# names the branch (`submodule update --remote --depth 1` cannot find a branch other than the default one), then its
+# .git moves under .git/modules as `submodule update` would leave it. A failed clone is tried once more, as
+# `submodule update` does. The commit the repo records comes too (its files only): a recipe that goes back to it
+# (ConnectionsNext's does) finds it there, where a shallow clone would make it download the whole history after all.
 if [ "$CODE" = 0 ] && [ -f "$SRC/.gitmodules" ]; then
   while read -r key branch; do
     [ -n "$branch" ] || continue
     name=${key#submodule.}; name=${name%.branch}
     path=$(git -C "$SRC" config -f .gitmodules --get "submodule.$name.path") || continue
-    if git -C "$SRC" submodule update -q --init --remote -- "$path" && git -C "$SRC" add -- "$path"; then
+    if git -C "$SRC" submodule init -q -- "$path" && url=$(git -C "$SRC" config --get "submodule.$name.url") \
+      && { git clone -q --depth 1 --branch "$branch" "$url" "$SRC/$path" || git clone -q --depth 1 --branch "$branch" "$url" "$SRC/$path"; } \
+      && git -C "$SRC" submodule absorbgitdirs -- "$path" && git -C "$SRC" add -- "$path"; then
+      pin=$(git -C "$SRC" rev-parse -q --verify "HEAD:$path") && ! git -C "$SRC/$path" cat-file -e "$pin" 2>/dev/null \
+        && { git -C "$SRC/$path" fetch -q --depth 1 origin "$pin" || echo "== submodule $path: its recorded commit ${pin:0:12} was not fetched"; }
       echo "== submodule $path follows $branch at $(git -C "$SRC/$path" rev-parse --short=12 HEAD)"
     else
       fail "submodule $path could not follow $branch" 3; break
@@ -429,11 +438,87 @@ except Exception: v=d
 print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
     [[ "$RLIMIT" =~ ^[0-9]+$ ]] || RLIMIT=7800
     [ "$RLIMIT" -le $((8100 - GATE_S)) ] || RLIMIT=$((8100 - GATE_S))
+    # --- automatic fleet-wide Rust build cache (cargo-fast) ---------------------------------------------------------
+    # Non-fatal opt-out via PB_NO_RUST_FAST=1. Gives every Rust repo a shared content-addressed cache
+    # (including bin, proc-macro, cdylib, and build-script outputs) on Backblaze B2 / S3 with zero recipe edits.
+    cf_np() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+    RUST_FAST_ENV=(); CF_ACTIVE=0; CF_BIN=""; CF_CAS="$WORK/cargo-fast-cas"; CF_STATS="$WORK/cf-stats.log"
+    CF_RESTORE_S=0; CF_SAVE_S=0; CF_EXE=""; [ "$FAMILY" = windows ] && CF_EXE=".exe"
+    if [ -z "${PB_NO_RUST_FAST:-}" ] && { [ -f "$SRC/Cargo.toml" ] || [ -f "$SRC/app/Cargo.toml" ]; } \
+       && [ -f "$HERE/scripts/cargo-fast/Cargo.toml" ] && [ "${#CACHE_ENV[@]}" -gt 0 ]; then
+      CF_CARGO="$(command -v cargo 2>/dev/null || true)"
+      if [ -z "$CF_CARGO" ] && [ -x "${USERPROFILE:-$HOME}/.cargo/bin/cargo$CF_EXE" ]; then
+        CF_CARGO="${USERPROFILE:-$HOME}/.cargo/bin/cargo$CF_EXE"
+      fi
+      if [ -z "$CF_CARGO" ]; then
+        echo "== rust-fast: skipped (cargo not installed yet on runner)"
+      else
+        CF_VER="$(cat "$HERE/scripts/cargo-fast/Cargo.toml" "$HERE/scripts/cargo-fast/src/"*.rs 2>/dev/null | sha256sum | cut -c1-12)"
+        CF_BIN_DIR="$WORK/cf-bin"; CF_BIN="$CF_BIN_DIR/cargo-fast$CF_EXE"
+        mkdir -p "$CF_BIN_DIR" "$CF_CAS"
+        if ! env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
+             bash -c '. "$PB_LIB/pb.sh"; pb_cache_restore cargo-fast-bin "$1" "$2"' _ "${OS_IN}-${CF_VER}" "$CF_BIN_DIR" >/dev/null 2>&1 \
+           || [ ! -x "$CF_BIN" ]; then
+          echo "== rust-fast: building cargo-fast ($CF_VER)"
+          if CARGO_TARGET_DIR="$WORK/cf-build" "$CF_CARGO" build --release --quiet --manifest-path "$HERE/scripts/cargo-fast/Cargo.toml" >/dev/null 2>&1 \
+             && cp "$WORK/cf-build/release/cargo-fast$CF_EXE" "$CF_BIN" && chmod +x "$CF_BIN"; then
+            env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
+              bash -c '. "$PB_LIB/pb.sh"; pb_cache_save cargo-fast-bin "$1" "$2"' _ "${OS_IN}-${CF_VER}" "$CF_BIN_DIR" >/dev/null 2>&1 || true
+          fi
+          rm -rf "$WORK/cf-build"
+        fi
+        if [ -x "$CF_BIN" ]; then
+          cf_t0=$SECONDS
+          if env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
+             bash -c '. "$PB_LIB/pb.sh"; pb_cache_restore cargo-fast-cas "$1" "$2"' _ "v1-${MODE:-default}" "$CF_CAS" >/dev/null 2>&1; then
+            echo "== rust-fast: cas restore hit (v1-${MODE:-default})"
+          else
+            echo "== rust-fast: cas restore miss (v1-${MODE:-default})"
+          fi
+          CF_RESTORE_S=$((SECONDS - cf_t0))
+          RUST_FAST_ENV=(
+            RUSTC_WRAPPER="$(cf_np "$CF_BIN")"
+            CARGO_FAST_CAS_DIR="$(cf_np "$CF_CAS")"
+            CARGO_FAST_MAX_GB=2
+            CARGO_FAST_STATS_FILE="$(cf_np "$CF_STATS")"
+            CARGO_INCREMENTAL=0
+          )
+          if [ "$RELEASE" != yes ]; then
+            RUST_FAST_ENV+=(CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only)
+          fi
+          if [ "$FAMILY" = windows ] && [ "$OS_IN" = windows-2025 ] && [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+            RUST_FAST_ENV+=(CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="C:/Program Files/LLVM/bin/lld-link.exe")
+          fi
+          CF_ACTIVE=1
+        else
+          echo "== rust-fast: skipped (cargo-fast build failed)"
+        fi
+      fi
+    fi
+
     limited "$RLIMIT" "$SRC" env "${SCRUB[@]}" \
-        ${CACHE_ENV[@]+"${CACHE_ENV[@]}"} ${RELEASE_ENV[@]+"${RELEASE_ENV[@]}"} "${LIB_ENV[@]}" \
+        ${CACHE_ENV[@]+"${CACHE_ENV[@]}"} ${RUST_FAST_ENV[@]+"${RUST_FAST_ENV[@]}"} ${RELEASE_ENV[@]+"${RELEASE_ENV[@]}"} "${LIB_ENV[@]}" \
         ${SECRET_ENV[@]+"${SECRET_ENV[@]}"} \
         bash "$RECIPE"
     echo "== recipe exit $CODE"
+
+    if [ "$CF_ACTIVE" = 1 ]; then
+      CF_HITS=0; CF_MISSES=0
+      if [ -f "$CF_STATS" ]; then
+        CF_HITS="$(grep -c '^HIT ' "$CF_STATS" 2>/dev/null || true)"
+        CF_MISSES="$(grep -c '^MISS ' "$CF_STATS" 2>/dev/null || true)"
+      fi
+      CF_TOTAL=$((CF_HITS + CF_MISSES))
+      CF_PCT=0; [ "$CF_TOTAL" -gt 0 ] && CF_PCT=$((CF_HITS * 100 / CF_TOTAL))
+      if [ "$CF_MISSES" -gt 0 ] && [ -d "$CF_CAS" ]; then
+        cf_s0=$SECONDS
+        CARGO_FAST_CAS_DIR="$(cf_np "$CF_CAS")" CARGO_FAST_MAX_GB=2 "$CF_BIN" cache-prune >/dev/null 2>&1 || true
+        env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
+          bash -c '. "$PB_LIB/pb.sh"; pb_cache_save cargo-fast-cas "$1" "$2"' _ "v1-${MODE:-default}" "$CF_CAS" >/dev/null 2>&1 || true
+        CF_SAVE_S=$((SECONDS - cf_s0))
+      fi
+      echo "== rust-fast: hits=$CF_HITS misses=$CF_MISSES (${CF_PCT}%), restore=${CF_RESTORE_S}s save=${CF_SAVE_S}s"
+    fi
   fi
 fi
 mark recipe

@@ -5,6 +5,7 @@
 #
 #   pb_cache_restore <name> <key> <dir>   unpack the cache <name>-<key> into <dir>; returns 1 on a miss or when the cache is unavailable
 #   pb_cache_save    <name> <key> <dir>   pack <dir> as the cache <name>-<key>; never fails the build (always returns 0)
+#   pb_rust_test_sharded [cargo args...]  splits cargo test targets across PB_IN_SHARD/PB_IN_SHARDS (1..20)
 #   pb_apple_signing                      macOS, secrets run: keychain + p12 + provisioning profiles; exports PB_KEYCHAIN, PB_KEYCHAIN_PASSWORD
 #   pb_android_signing                    any OS, secrets run: opens the bundle's one .jks/.keystore (env: ANDROID_KEYSTORE_PASSWORD,
 #                                         ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD); exports PB_ANDROID_KEYSTORE, PB_ANDROID_GRADLE_ARGS
@@ -255,4 +256,45 @@ pb_android_sign() {
   esac
   _pb_say "android signing: ${f##*/} signed and verified"
   return 0
+}
+
+# --- Shared Rust test sharding ---------------------------------------------------------------------------------
+# pb_rust_test_sharded [cargo test args...]: splits workspace test targets across PB_IN_SHARD/PB_IN_SHARDS
+# (1 <= shard <= shards <= 20). When shards == 1, runs `cargo test "$@"` unchanged.
+pb_rust_test_sharded() {
+  local shard="${PB_IN_SHARD:-1}" shards="${PB_IN_SHARDS:-1}"
+  if ! [[ "$shard" =~ ^([1-9]|1[0-9]|20)$ && "$shards" =~ ^([1-9]|1[0-9]|20)$ ]] || (( shard > shards )); then
+    _pb_say "pb_rust_test_sharded: invalid PB_IN_SHARD=$shard PB_IN_SHARDS=$shards (expected 1 <= shard <= shards <= 20)"
+    return 2
+  fi
+  if (( shards == 1 )); then
+    cargo test "$@"
+    return $?
+  fi
+  local py=python3; command -v python3 >/dev/null 2>&1 || py=python
+  local targets=() line
+  while IFS= read -r line; do
+    [ -n "$line" ] && targets+=("$line")
+  done < <(cargo metadata --no-deps --format-version 1 | "$py" -c '
+import json, sys
+shard, shards = int(sys.argv[1]), int(sys.argv[2])
+meta = json.load(sys.stdin)
+names = sorted(
+    {t["name"] for p in meta["packages"] for t in p["targets"] if "test" in t["kind"] and t["test"]},
+    key=lambda n: (n != "integration", n),
+)
+if shard == 1:
+    print("--lib")
+    print("--bins")
+for idx, name in enumerate(names, start=1):
+    if idx % shards + 1 == shard:
+        print("--test")
+        print(name)
+' "$shard" "$shards" | tr -d '\r')
+  if (( ${#targets[@]} == 0 )); then
+    _pb_say "pb_rust_test_sharded: shard $shard/$shards has no assigned targets; skipping"
+    return 0
+  fi
+  _pb_say "pb_rust_test_sharded: shard $shard/$shards targets: ${targets[*]}"
+  cargo test "$@" "${targets[@]}"
 }
