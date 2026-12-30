@@ -38,9 +38,11 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let target_root = infer_target_root(&out_dir);
     let cas_dir = cas::default_cas_dir(Some(&target_root));
 
-    // Inject deterministic /Brepro on Windows MSVC targets (including host proc-macros!).
+    // Inject deterministic /Brepro on Windows MSVC targets (including host proc-macros!). Never on another
+    // target: a wasm32 or windows-gnu link has another linker, which takes /Brepro for a file and fails.
     let mut final_args: Vec<String> = rustc_args.to_vec();
-    if cfg!(windows) && !has_brepro(&final_args) && wants_link(&final_args) {
+    let msvc = find_flag_value(&final_args, "--target").is_none_or(|target| target.contains("msvc"));
+    if cfg!(windows) && msvc && !has_brepro(&final_args) && wants_link(&final_args) {
         final_args.push("-C".to_string());
         final_args.push("link-arg=/Brepro".to_string());
     }
