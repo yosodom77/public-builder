@@ -30,7 +30,8 @@
 #          and any debug session. A secret value is never written to the public log or a workflow command.
 # Debug:   a dispatch with debug_minutes > 0 opens an SSH session (upterm) into the runner after the recipe ends,
 #          that only the keys in keys/debug-authorized_keys can join. See debug_session below.
-# Store:   GitHub OIDC -> a role that can only s3:PutObject into the bucket; no stored key.
+# Store:   GitHub OIDC -> the private MicroCI store in Connections (scripts/store.py), where the owner reads it, and a copy
+#          through a role that can only s3:PutObject into the bucket; no stored key for either.
 # Seal:    pbenc1 = tar of format.txt, key.bin (RSA-OAEP of "<aes hex> <iv hex> <mac hex>"), data.ct (AES-256-CBC),
 #          mac.txt (HMAC-SHA256 hex). Opened by MicroHydra's microci (ci_log).
 
@@ -646,6 +647,14 @@ ship() {
   return 1
 }
 
+# The same files to the store in Connections, which is where ci_log reads. Leaves STORE_ERR empty, or its one word.
+store() {
+  STORE_ERR=$(py "$HERE/scripts/store.py" "$@" 2>/dev/null)
+  [ "$STORE_ERR" != ok ] || { STORE_ERR=""; return 0; }
+  [[ "$STORE_ERR" =~ ^[a-z]+(:[0-9]{3})?$ ]] || STORE_ERR=other
+  return 1
+}
+
 PREFIX="$PROJECT/$RUN_KEY"
 [[ "$PROJECT" =~ ^[A-Z0-9_]{1,32}$ ]] || PREFIX="_invalid/$RUN_KEY"
 
@@ -663,7 +672,10 @@ DEBUG_END_FILE=/tmp/pb-debug-end
 debug_note() {  # debug_note <text>: seal it as debug.pbenc and upload that file now, so ci_debug can read it while the session is up
   case "$1" in "no session"*) echo "== debug: $1" ;; esac
   printf '%s\n' "$1" >"$WORK/debug.txt"
-  if seal "$WORK/debug.txt" "$WORK/ship/debug.pbenc" && sts "pbd-$RUN_KEY" 900 \
+  if seal "$WORK/debug.txt" "$WORK/ship/debug.pbenc"; then
+    store "$WORK/ship/debug.pbenc" && echo "== debug: note stored" || echo "!! debug: the note did not reach the store ($STORE_ERR)"
+  fi
+  if [ -s "$WORK/ship/debug.pbenc" ] && sts "pbd-$RUN_KEY" 900 \
      && AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" \
         aws s3 cp --only-show-errors --region "$PB_S3_REGION" "$WORK/ship/debug.pbenc" "s3://$PB_S3_BUCKET/$PREFIX/debug.pbenc"; then
     echo "== debug: note uploaded"
@@ -773,13 +785,20 @@ mark seal-outputs
 echo "== t total $(perl -e "printf '%.2f', $(now)-$T0")"
 exec >/dev/null 2>&1          # the log is closed; nothing more is written to it
 SHIPPED=no
-seal "$LOG" "$WORK/ship/log.pbenc" && ship && SHIPPED=ok
+STORE_ERR=seal
+if seal "$LOG" "$WORK/ship/log.pbenc"; then
+  # Both at once. The store's result says whether the log can be read; the bucket's copy is kept beside it.
+  { store "$WORK"/ship/*.pbenc; echo "$STORE_ERR" >"$WORK/store.err"; } & store_pid=$!   # ship starts others of its own
+  ship && SHIPPED=ok
+  wait "$store_pid"; STORE_ERR=$(cat "$WORK/store.err" 2>/dev/null || echo other)
+  [ -n "$STORE_ERR" ] || SHIPPED=ok
+fi
 T=$(perl -e "printf '%.0f', $(now)-$T0")
 rm -rf "$WORK"
 
 if [ "$CODE" = 0 ] && [ "$SHIPPED" = ok ]; then RESULT=PASS; else RESULT=FAIL; fi
 [ "$SHIPPED" = ok ] || [ "$CODE" != 0 ] || CODE=70
-if [ "$SHIPPED" = ok ]; then STORE=stored; else STORE="NOT-stored ship=$SHIP_ERR"; fi
+if [ "$SHIPPED" = ok ]; then STORE="stored${STORE_ERR:+ store=$STORE_ERR}"; else STORE="NOT-stored ship=$SHIP_ERR"; fi
 say "$RESULT exit=$CODE${TIMED_OUT:+ timeout=${TIMED_OUT}s}${GATE_FAILED:+ phase=gate} log=$STORE t=${T}s"
 [ "$GREEN" = yes ] && exit 0   # green=true: the line above is the result; see the trap
 exit "$CODE"
