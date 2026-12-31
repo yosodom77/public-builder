@@ -57,7 +57,7 @@ Opt-in options (a run that asks for none behaves exactly as above):
   signs and verifies an `.apk` (apksigner) or `.aab`/`.jar` (jarsigner).
 * `debug_minutes` above 0 (at most 120): after the recipe, pass or fail, an SSH session into the runner (upterm, pinned by
   SHA-256; macOS, Linux and Windows) that only the keys in
-  `keys/debug-authorized_keys` can join (the owner's key, and a debug-only key whose private half is in Connections Studio as the ssh instance `public-builder-debug`, so an AI on either PC can join through Connections' ssh tool). The connection command is sealed to `<PROJECT>/<run>-<attempt>/debug.pbenc` and
+  `keys/debug-authorized_keys` can join (the owner's own), and the dispatch's `debug_key`: one plain `ssh-ed25519` public key that MicroHydra makes fresh for the run and that is good for its first attempt alone (a dispatch on `main`, both `github.actor` and `github.triggering_actor` in `PB_ALLOWED_ACTORS`; anything else opens no session). The connection command is sealed to `<PROJECT>/<run>-<attempt>/debug.pbenc` and
   uploaded at once (MicroCI's `ci_debug` opens it). The session ends when the minutes pass, when you type `exit`, or
   when you run `touch /tmp/pb-debug-end` in it; the run then seals and ships as usual, and the recipe decides PASS/FAIL.
 

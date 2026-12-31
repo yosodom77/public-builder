@@ -29,7 +29,8 @@
 #          variable; the folder, and whatever pb_apple_signing made (keychain, profiles), are removed after the recipe
 #          and any debug session. A secret value is never written to the public log or a workflow command.
 # Debug:   a dispatch with debug_minutes > 0 opens an SSH session (upterm) into the runner after the recipe ends,
-#          that only the keys in keys/debug-authorized_keys can join. See debug_session below.
+#          that only the keys in keys/debug-authorized_keys can join, and the dispatch's own debug_key (a public key made
+#          for this one run). See debug_session below.
 # Store:   GitHub OIDC -> the private MicroCI store in Connections (scripts/store.py), where the owner reads it, and a copy
 #          through a role that can only s3:PutObject into the bucket; no stored key for either.
 # Seal:    pbenc1 = tar of format.txt, key.bin (RSA-OAEP of "<aes hex> <iv hex> <mac hex>"), data.ct (AES-256-CBC),
@@ -72,6 +73,11 @@ NAMED=$(py -c 'import json,sys;v=json.load(open(sys.argv[1]))["inputs"].get("inp
 GREEN=$(py -c 'import json,sys;print("yes" if str(json.load(open(sys.argv[1]))["inputs"].get("green","")).lower()=="true" else "no")' "$GITHUB_EVENT_PATH")
 GATE=$(py -c 'import json,sys;print("yes" if str(json.load(open(sys.argv[1]))["inputs"].get("gate","")).lower()=="true" else "no")' "$GITHUB_EVENT_PATH")
 [ "$NAMED" = . ] && NAMED=""
+# debug_key: "" when absent, "!" unless it is exactly one plain ssh-ed25519 public key: no options, comment or second line.
+DEBUG_KEY=$(py -c 'import json,re,sys;k=json.load(open(sys.argv[1]))["inputs"].get("debug_key") or "";print("" if k=="" else k if isinstance(k,str) and re.fullmatch(r"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}",k) else "!")' "$GITHUB_EVENT_PATH")
+# It is for the first attempt alone: a re-run would open to a key whose other half is long gone.
+[ -z "$DEBUG_KEY" ] || { [ "${PB_DEBUG_KEY_OK:-no}" = yes ] && [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ "${GITHUB_REF:-}" = refs/heads/main ] && [ "${GITHUB_RUN_ATTEMPT:-}" = 1 ]; } || DEBUG_KEY='!'
+unset PB_DEBUG_KEY_OK
 RUN_KEY="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 echo "== public-builder: project=$PROJECT ref=$REF os=$OS_IN release=$RELEASE mode=${MODE:--} secrets=$SECRETS debug_minutes=$DEBUG_MIN run=$RUN_KEY"
 [ -n "$NAMED" ] && [ "$NAMED" != '!' ] && echo "== inputs: $NAMED"   # this goes to the private log only
@@ -660,7 +666,7 @@ PREFIX="$PROJECT/$RUN_KEY"
 
 # --- debug session (debug_minutes > 0) ----------------------------------------------------------------------------
 # After the recipe, whatever its result, an SSH session into the runner that ONLY the keys in keys/debug-authorized_keys
-# can join. Tool: upterm (owenthereal/upterm), a Go binary built for macOS and Linux, x64 and ARM, whose --authorized-keys
+# and the dispatch's own debug_key can join. Tool: upterm (owenthereal/upterm), a Go binary built for macOS and Linux, x64 and ARM, whose --authorized-keys
 # lets only the listed keys in, with --detach/--accept for a runner nobody sits at. The release tarball is pinned by the
 # SHA-256 below (each checked by downloading it once and hashing it, and against the digests GitHub shows for the assets).
 # The connection command is sealed to <PROJECT>/<RUN_KEY>/debug.pbenc and uploaded at once. The session ends when
@@ -700,6 +706,14 @@ debug_session() {  # debug_session <minutes>
       esac; exe=.exe ;;
     *) debug_note "no session: no pinned upterm build for $FAMILY/$(uname -m)"; return 0 ;;
   esac
+  if [ "$DEBUG_KEY" = '!' ]; then
+    debug_note "no session: debug_key is not one plain ssh-ed25519 key, or this run may not bring one (a dispatch on main by allowed accounts, first attempt)."
+    return 0
+  fi
+  if [ -n "$DEBUG_KEY" ]; then   # this run's own list: the standing keys and the one it was dispatched with
+    { cat "$keys"; printf '\n%s\n' "$DEBUG_KEY"; } >"$WORK/debug-keys" || { debug_note "no session: the key list could not be written"; return 0; }
+    keys="$WORK/debug-keys"
+  fi
   # Never open a session unless at least one key is listed and every listed line is a valid public key.
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n+1)); line="${line%$'\r'}"
@@ -758,7 +772,7 @@ d=json.load(sys.stdin); print(find(d,"sshCommand") or find(d,"joinCommand") or "
   end_at=$(( $(date +%s) + mins*60 ))
   until_s=$(perl -e 'print scalar gmtime shift' "$end_at")
   rm -f "$DEBUG_END_FILE"
-  debug_note "connect: $cmd${nl}Only the keys in keys/debug-authorized_keys can join (ssh uses your own key).${nl}The session ends at $until_s UTC at the latest (debug_minutes=$mins).${nl}To end it sooner: type exit in the session, or run: touch $DEBUG_END_FILE${nl}The shell starts in the checkout with the recipe's environment (PB_OUT, PB_WORK, PB_LIB; PB_SECRETS on a secrets run). The run seals and ships after the session; PASS or FAIL is the recipe's result."
+  debug_note "connect: $cmd${nl}Only the keys in keys/debug-authorized_keys can join (ssh uses your own key)${DEBUG_KEY:+, and the key this run was dispatched with}.${nl}The session ends at $until_s UTC at the latest (debug_minutes=$mins).${nl}To end it sooner: type exit in the session, or run: touch $DEBUG_END_FILE${nl}The shell starts in the checkout with the recipe's environment (PB_OUT, PB_WORK, PB_LIB; PB_SECRETS on a secrets run). The run seals and ships after the session; PASS or FAIL is the recipe's result."
   echo "== debug: session up until $until_s UTC"
   "$d/upterm$exe" session wait pb-debug >/dev/null 2>&1 &
   wp=$!

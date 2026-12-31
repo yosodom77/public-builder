@@ -54,6 +54,11 @@ on:
         required: false
         type: number
         default: 0
+      debug_key:
+        description: "Debug session: one more public key that may join this run's session alone (a plain ssh-ed25519 line, no options)"
+        required: false
+        type: string
+        default: ""
       gate:
         description: "Run the private repo's .public-builder/config.json gate commands before the recipe; a failure skips the recipe (the line says phase=gate)"
         required: false
@@ -110,4 +115,6 @@ jobs:
           PB_B2_CACHE: ${{ !(inputs.release || inputs.secrets) && secrets[format('PB_{0}_B2', inputs.project)] || '' }}
           PB_B2_TRUSTED: ${{ (inputs.release || inputs.secrets) && secrets[format('PB_{0}_B2T', inputs.project)] || '' }}
           PB_B2_BUCKET: ${{ secrets.PB_B2_BUCKET }}
+          # debug_key counts only on a dispatch on main where whoever started the run and whoever set it going are both allowed.
+          PB_DEBUG_KEY_OK: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && contains(fromJSON(vars.PB_ALLOWED_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.PB_ALLOWED_ACTORS || '[]'), github.triggering_actor) && 'yes' || 'no' }}
         run: bash scripts/run.sh
