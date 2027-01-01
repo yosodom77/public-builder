@@ -445,39 +445,44 @@ except Exception: v=d
 print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
     [[ "$RLIMIT" =~ ^[0-9]+$ ]] || RLIMIT=7800
     [ "$RLIMIT" -le $((8100 - GATE_S)) ] || RLIMIT=$((8100 - GATE_S))
-    # --- automatic fleet-wide Rust build cache (cargo-fast) ---------------------------------------------------------
+    # --- automatic fleet-wide Rust build cache (Cargo Nitro) -------------------------------------------------------
+    # Every run takes the newest release of github.com/LunarWerxs/cargo-nitro; its build is cached per release.
     # Non-fatal opt-out via PB_NO_RUST_FAST=1. Gives every Rust repo a shared content-addressed cache
     # (including bin, proc-macro, cdylib, and build-script outputs) on Backblaze B2 / S3 with zero recipe edits.
     cf_np() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
-    RUST_FAST_ENV=(); CF_ACTIVE=0; CF_BIN=""; CF_CAS="$WORK/cargo-fast-cas"; CF_STATS="$WORK/cf-stats.log"
+    RUST_FAST_ENV=(); CF_ACTIVE=0; CF_BIN=""; CF_CAS="$WORK/cargo-nitro-cas"; CF_STATS="$WORK/cf-stats.log"
     CF_RESTORE_S=0; CF_SAVE_S=0; CF_EXE=""; [ "$FAMILY" = windows ] && CF_EXE=".exe"
     if [ -z "${PB_NO_RUST_FAST:-}" ] && { [ -f "$SRC/Cargo.toml" ] || [ -f "$SRC/app/Cargo.toml" ]; } \
-       && [ -f "$HERE/scripts/cargo-fast/Cargo.toml" ] && [ "${#CACHE_ENV[@]}" -gt 0 ]; then
+       && [ "${#CACHE_ENV[@]}" -gt 0 ]; then
+      CF_REPO=https://github.com/LunarWerxs/cargo-nitro
+      CF_VER="$(git ls-remote --tags --refs "$CF_REPO" 'v*' 2>/dev/null | sed -n 's,.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$,\1,p' | sort -V | tail -1)"
       CF_CARGO="$(command -v cargo 2>/dev/null || true)"
       if [ -z "$CF_CARGO" ] && [ -x "${USERPROFILE:-$HOME}/.cargo/bin/cargo$CF_EXE" ]; then
         CF_CARGO="${USERPROFILE:-$HOME}/.cargo/bin/cargo$CF_EXE"
       fi
       if [ -z "$CF_CARGO" ]; then
         echo "== rust-fast: skipped (cargo not installed yet on runner)"
+      elif [ -z "$CF_VER" ]; then
+        echo "== rust-fast: skipped (no Cargo Nitro release found)"
       else
-        CF_VER="$(cat "$HERE/scripts/cargo-fast/Cargo.toml" "$HERE/scripts/cargo-fast/src/"*.rs 2>/dev/null | sha256sum | cut -c1-12)"
-        CF_BIN_DIR="$WORK/cf-bin"; CF_BIN="$CF_BIN_DIR/cargo-fast$CF_EXE"
+        CF_BIN_DIR="$WORK/cf-bin"; CF_BIN="$CF_BIN_DIR/cargo-nitro$CF_EXE"
         mkdir -p "$CF_BIN_DIR" "$CF_CAS"
         if ! env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
-             bash -c '. "$PB_LIB/pb.sh"; pb_cache_restore cargo-fast-bin "$1" "$2"' _ "${OS_IN}-${CF_VER}" "$CF_BIN_DIR" >/dev/null 2>&1 \
+             bash -c '. "$PB_LIB/pb.sh"; pb_cache_restore cargo-nitro-bin "$1" "$2"' _ "${OS_IN}-${CF_VER}" "$CF_BIN_DIR" >/dev/null 2>&1 \
            || [ ! -x "$CF_BIN" ]; then
-          echo "== rust-fast: building cargo-fast ($CF_VER)"
-          if CARGO_TARGET_DIR="$WORK/cf-build" "$CF_CARGO" build --release --quiet --manifest-path "$HERE/scripts/cargo-fast/Cargo.toml" >/dev/null 2>&1 \
-             && cp "$WORK/cf-build/release/cargo-fast$CF_EXE" "$CF_BIN" && chmod +x "$CF_BIN"; then
+          echo "== rust-fast: building Cargo Nitro $CF_VER"
+          if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$CF_VER" "$CF_REPO" "$WORK/cf-src" >/dev/null 2>&1 \
+             && CARGO_TARGET_DIR="$WORK/cf-build" "$CF_CARGO" build --release --quiet --manifest-path "$WORK/cf-src/Cargo.toml" >/dev/null 2>&1 \
+             && cp "$WORK/cf-build/release/cargo-nitro$CF_EXE" "$CF_BIN" && chmod +x "$CF_BIN"; then
             env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
-              bash -c '. "$PB_LIB/pb.sh"; pb_cache_save cargo-fast-bin "$1" "$2"' _ "${OS_IN}-${CF_VER}" "$CF_BIN_DIR" >/dev/null 2>&1 || true
+              bash -c '. "$PB_LIB/pb.sh"; pb_cache_save cargo-nitro-bin "$1" "$2"' _ "${OS_IN}-${CF_VER}" "$CF_BIN_DIR" >/dev/null 2>&1 || true
           fi
-          rm -rf "$WORK/cf-build"
+          rm -rf "$WORK/cf-build" "$WORK/cf-src"
         fi
         if [ -x "$CF_BIN" ]; then
           cf_t0=$SECONDS
           if env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
-             bash -c '. "$PB_LIB/pb.sh"; pb_cache_restore cargo-fast-cas "$1" "$2"' _ "v1-${MODE:-default}" "$CF_CAS" >/dev/null 2>&1; then
+             bash -c '. "$PB_LIB/pb.sh"; pb_cache_restore cargo-nitro-cas "$1" "$2"' _ "v1-${MODE:-default}" "$CF_CAS" >/dev/null 2>&1; then
             echo "== rust-fast: cas restore hit (v1-${MODE:-default})"
           else
             echo "== rust-fast: cas restore miss (v1-${MODE:-default})"
@@ -485,9 +490,9 @@ print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
           CF_RESTORE_S=$((SECONDS - cf_t0))
           RUST_FAST_ENV=(
             RUSTC_WRAPPER="$(cf_np "$CF_BIN")"
-            CARGO_FAST_CAS_DIR="$(cf_np "$CF_CAS")"
-            CARGO_FAST_MAX_GB=2
-            CARGO_FAST_STATS_FILE="$(cf_np "$CF_STATS")"
+            CARGO_NITRO_CAS_DIR="$(cf_np "$CF_CAS")"
+            CARGO_NITRO_MAX_GB=2
+            CARGO_NITRO_STATS_FILE="$(cf_np "$CF_STATS")"
             CARGO_INCREMENTAL=0
           )
           if [ "$RELEASE" != yes ]; then
@@ -498,7 +503,7 @@ print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
           fi
           CF_ACTIVE=1
         else
-          echo "== rust-fast: skipped (cargo-fast build failed)"
+          echo "== rust-fast: skipped (Cargo Nitro build failed)"
         fi
       fi
     fi
@@ -585,9 +590,9 @@ CFSHIM
       CF_PCT=0; [ "$CF_TOTAL" -gt 0 ] && CF_PCT=$((CF_HITS * 100 / CF_TOTAL))
       if [ "$CF_MISSES" -gt 0 ] && [ -d "$CF_CAS" ]; then
         cf_s0=$SECONDS
-        CARGO_FAST_CAS_DIR="$(cf_np "$CF_CAS")" CARGO_FAST_MAX_GB=2 "$CF_BIN" cache-prune >/dev/null 2>&1 || true
+        CARGO_NITRO_CAS_DIR="$(cf_np "$CF_CAS")" CARGO_NITRO_MAX_GB=2 "$CF_BIN" cache-prune >/dev/null 2>&1 || true
         env "${CACHE_ENV[@]}" PB_LIB="$HERE/scripts/lib" PB_WORK="$PB_WORK" \
-          bash -c '. "$PB_LIB/pb.sh"; pb_cache_save cargo-fast-cas "$1" "$2"' _ "v1-${MODE:-default}" "$CF_CAS" >/dev/null 2>&1 || true
+          bash -c '. "$PB_LIB/pb.sh"; pb_cache_save cargo-nitro-cas "$1" "$2"' _ "v1-${MODE:-default}" "$CF_CAS" >/dev/null 2>&1 || true
         CF_SAVE_S=$((SECONDS - cf_s0))
       fi
       echo "== rust-fast: hits=$CF_HITS misses=$CF_MISSES (${CF_PCT}%), restore=${CF_RESTORE_S}s save=${CF_SAVE_S}s"
